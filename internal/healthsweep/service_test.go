@@ -229,3 +229,43 @@ func TestStartStopLifecycle(t *testing.T) {
 	}
 	t.Fatalf("sweep never probed the enabled channel: %+v", svc.Status())
 }
+
+// A loop must not keep probing a channel that has been deleted (or disabled)
+// while the process is running: before this was fixed the goroutine kept
+// calling Probe every interval until a restart, logging channel_not_found and
+// writing orphan channel_health_history rows.
+func TestChannelLoopStopsAfterChannelDeleted(t *testing.T) {
+	db := openSweepTestDB(t)
+	siteID, _ := db.Site.Create(&domain.Site{Name: "s", Status: domain.StatusEnabled})
+	credID, _ := db.Credential.Create(&domain.Credential{SiteID: siteID, Kind: "api_key", SecretEnc: []byte("enc"), Status: domain.StatusEnabled})
+	chID, err := db.Channel.Create(&domain.Channel{SiteID: &siteID, CredentialID: &credID, Name: "c", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeProber{lat: map[int64]int{chID: 50}}
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.IntervalSeconds = 1
+	cfg.JitterSeconds = 0
+	svc := New(db, fake, nil, cfg)
+	svc.Start()
+	defer svc.Stop()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && fake.callCount() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fake.callCount() == 0 {
+		t.Fatal("sweep never probed the enabled channel")
+	}
+
+	if err := db.Channel.Delete(chID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1500 * time.Millisecond) // let any in-flight round finish
+	before := fake.callCount()
+	time.Sleep(2500 * time.Millisecond)
+	if got := fake.callCount(); got != before {
+		t.Fatalf("loop kept probing deleted channel: calls %d -> %d", before, got)
+	}
+}

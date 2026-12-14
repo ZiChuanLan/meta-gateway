@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -178,7 +179,16 @@ func (n *Notifier) SendAlert(ctx context.Context, level AlertLevel, title, messa
 	// transient failure must not swallow subsequent alerts inside the window.
 	if delivered.Load() && cooldown > 0 {
 		n.mu.Lock()
-		n.alertSent[sig] = n.now()
+		now := n.now()
+		n.alertSent[sig] = now
+		// Drop entries whose cooldown has already elapsed. They no longer
+		// suppress anything, and without this the map grows without bound on a
+		// long-running process that emits many distinct alert messages.
+		for k, ts := range n.alertSent {
+			if now.Sub(ts) >= cooldown {
+				delete(n.alertSent, k)
+			}
+		}
 		n.mu.Unlock()
 	}
 	return delivered.Load()
@@ -210,7 +220,11 @@ func (n *Notifier) deliverWebhook(ctx context.Context, legacyURL, alertURL strin
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 300
+	if resp.StatusCode >= 300 {
+		log.Printf("alert: webhook %s: HTTP %d: %s", title, resp.StatusCode, errBody(resp))
+		return false
+	}
+	return true
 }
 
 func (n *Notifier) deliverBark(ctx context.Context, barkURL, title, message string) bool {
@@ -225,7 +239,11 @@ func (n *Notifier) deliverBark(ctx context.Context, barkURL, title, message stri
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 300
+	if resp.StatusCode >= 300 {
+		log.Printf("alert: bark %s: HTTP %d: %s", title, resp.StatusCode, errBody(resp))
+		return false
+	}
+	return true
 }
 
 func (n *Notifier) deliverServerChan(ctx context.Context, key, title, message string) bool {
@@ -243,7 +261,11 @@ func (n *Notifier) deliverServerChan(ctx context.Context, key, title, message st
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 300
+	if resp.StatusCode >= 300 {
+		log.Printf("alert: serverchan %s: HTTP %d: %s", title, resp.StatusCode, errBody(resp))
+		return false
+	}
+	return true
 }
 
 func (n *Notifier) deliverTelegram(ctx context.Context, botToken, chatID, title, message string) bool {
@@ -262,7 +284,20 @@ func (n *Notifier) deliverTelegram(ctx context.Context, botToken, chatID, title,
 		return false
 	}
 	defer resp.Body.Close()
-	return resp.StatusCode < 300
+	if resp.StatusCode >= 300 {
+		log.Printf("alert: telegram %s: HTTP %d: %s", title, resp.StatusCode, errBody(resp))
+		return false
+	}
+	return true
+}
+
+// errBody returns a short, log-friendly excerpt of a failed response body
+// (e.g. Telegram's {"ok":false,"description":"chat not found"}). A non-2xx
+// delivery used to return false silently, so a revoked token or blocked chat
+// made alerts disappear without a trace in the logs.
+func errBody(resp *http.Response) string {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+	return strings.TrimSpace(string(body))
 }
 
 // smtpDialTimeout bounds the TCP connect; smtpSessionTimeout bounds the whole
