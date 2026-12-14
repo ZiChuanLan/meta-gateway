@@ -9,6 +9,7 @@ package healthsweep
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand/v2"
 	"sort"
@@ -406,18 +407,37 @@ func (s *Service) probeOnceContext(parent context.Context, channelID int64) {
 	// Alert on transitions only (steady-state failures would spam; the notifier
 	// throttles anyway, but the transition filter keeps the signal clean).
 	if s.notifier != nil && existed && previous.State != state {
-		switch state {
-		case StateOperational:
-			s.notifier.SendAlert(ctx, webhook.AlertInfo, "渠道健康恢复",
-				channelAlertText(channelID, "已恢复 operational"))
-		case StateDegraded:
-			s.notifier.SendAlert(ctx, webhook.AlertWarning, "渠道性能降级",
-				channelAlertText(channelID, "延迟超过阈值"))
-		case StateError:
-			s.notifier.SendAlert(ctx, webhook.AlertError, "渠道探测失败",
-				channelAlertText(channelID, health.Error))
+		label := s.channelLabel(channelID)
+		title := map[string]string{
+			StateOperational: "渠道健康恢复",
+			StateDegraded:    "渠道性能降级",
+			StateError:       "渠道探测失败",
+		}[state]
+		level := map[string]webhook.AlertLevel{
+			StateOperational: webhook.AlertInfo,
+			StateDegraded:    webhook.AlertWarning,
+			StateError:       webhook.AlertError,
+		}[state]
+		if title != "" {
+			s.notifier.SendAlert(ctx, level, title,
+				channelAlertText(label, probeAlertDetail(state, latency, cfg.DegradedThresholdMs, health.Error, previous.State)))
 		}
 	}
+}
+
+// probeAlertDetail renders the operator-facing detail line for a channel state
+// transition: latency vs. threshold, probe failure category and the state the
+// channel came from, so the notification can be understood on its own.
+func probeAlertDetail(state string, latencyMs, thresholdMs int, errCategory string, prev string) string {
+	switch state {
+	case StateOperational:
+		return fmt.Sprintf("已恢复 operational (延迟 %dms, 之前 %s)", latencyMs, prev)
+	case StateDegraded:
+		return fmt.Sprintf("延迟 %dms 超过阈值 %dms (之前 %s)", latencyMs, thresholdMs, prev)
+	case StateError:
+		return fmt.Sprintf("探测失败: %s (之前 %s)", errCategory, prev)
+	}
+	return ""
 }
 
 func (s *Service) acquireProbeSlot(ctx context.Context, limit int) bool {
@@ -481,6 +501,19 @@ func probeCategory(err error) string {
 	return "upstream_failure"
 }
 
-func channelAlertText(channelID int64, detail string) string {
-	return "渠道 #" + strconv.FormatInt(channelID, 10) + ": " + detail
+// channelLabel renders "11 名称" for operator notifications so a message can be
+// understood without opening the admin UI. The name is best-effort: a missing
+// or unreadable channel falls back to the bare id.
+func (s *Service) channelLabel(channelID int64) string {
+	label := strconv.FormatInt(channelID, 10)
+	if s.db != nil && s.db.Channel != nil {
+		if ch, err := s.db.Channel.GetByID(channelID); err == nil && ch != nil && ch.Name != "" {
+			label += " " + ch.Name
+		}
+	}
+	return label
+}
+
+func channelAlertText(label, detail string) string {
+	return "渠道 #" + label + ": " + detail
 }
