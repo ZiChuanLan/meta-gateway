@@ -293,7 +293,9 @@ func (s *Service) reserveLoop(channelID int64) bool {
 
 // channelLoop probes one channel forever, with jitter between rounds. It
 // re-reads the sweep config at every round so interval/jitter changes are
-// picked up live, and exits when the sweep is disabled at runtime.
+// picked up live, and exits when the sweep is disabled at runtime or when the
+// channel it belongs to is deleted/disabled (the supervisor re-creates the
+// loop if the channel is enabled again).
 func (s *Service) channelLoop(ctx context.Context, channelID int64) {
 	defer s.wg.Done()
 	// Register liveness (entry with unknown state) so the supervisor does not
@@ -311,6 +313,9 @@ func (s *Service) channelLoop(ctx context.Context, channelID int64) {
 		if !cfg.Enabled {
 			return // sweep switched off at runtime
 		}
+		if !s.channelStillEnabled(channelID) {
+			return // channel deleted or disabled since the loop was spawned
+		}
 		delay := time.Duration(cfg.IntervalSeconds)*time.Second +
 			time.Duration(rand.IntN(cfg.JitterSeconds+1))*time.Second
 		timer := time.NewTimer(delay)
@@ -319,9 +324,31 @@ func (s *Service) channelLoop(ctx context.Context, channelID int64) {
 			timer.Stop()
 			return
 		case <-timer.C:
+			// Re-check right before probing: the channel may have been deleted
+			// while the timer was sleeping. Without this the loop keeps probing
+			// a gone channel (channel_not_found spam + orphan health rows)
+			// until the process restarts.
+			if !s.channelStillEnabled(channelID) {
+				return
+			}
 			s.probeOnceContext(ctx, channelID)
 		}
 	}
+}
+
+// channelStillEnabled reports whether the channel still exists and is enabled.
+// Transient store errors return true so a flaky DB never kills a healthy loop;
+// a channel that is really gone is picked up on the next round.
+func (s *Service) channelStillEnabled(channelID int64) bool {
+	if s.db == nil || s.db.Channel == nil {
+		return true // tests / wiring without a channel store
+	}
+	ch, err := s.db.Channel.GetByID(channelID)
+	if err != nil {
+		log.Printf("healthsweep: check channel %d: %v", channelID, err)
+		return true
+	}
+	return ch != nil && ch.Status == domain.StatusEnabled
 }
 
 // probeOnce keeps the synchronous test/maintenance hook using the service's

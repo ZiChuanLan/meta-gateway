@@ -1,11 +1,17 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 // TestSendAlertDeliversToWebhookAndCoalesces verifies the multi-channel alert
@@ -115,5 +121,62 @@ func TestSendAlertFailedDeliveryDoesNotArmCooldown(t *testing.T) {
 	}
 	if got := hits.value(); got != 1 {
 		t.Fatalf("healthy hits=%d want 1", got)
+	}
+}
+
+// A non-2xx response is a delivery failure and must leave a trace: the status
+// code and the response body (e.g. Telegram's "chat not found") used to be
+// dropped silently, so revoked tokens / blocked chats lost alerts with no log.
+func TestFailedDeliveryLogsStatusAndBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"ok":false,"description":"chat not found"}`))
+	}))
+	t.Cleanup(server.Close)
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	notifier := New("", 0)
+	notifier.SetAlertConfig(AlertConfig{WebhookURL: server.URL, CooldownSeconds: 60})
+	if notifier.SendAlert(context.Background(), AlertWarning, "t", "m") {
+		t.Fatal("HTTP 400 must be treated as a delivery failure")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "HTTP 400") || !strings.Contains(out, "chat not found") {
+		t.Fatalf("expected status and body in log, got %q", out)
+	}
+}
+
+// Cooldown entries are only useful until the cooldown elapses; they must be
+// pruned instead of accumulating for the lifetime of the process.
+func TestAlertCooldownMapIsPruned(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	now := time.Unix(1_700_000_000, 0)
+	notifier := New("", 0)
+	notifier.now = func() time.Time { return now }
+	notifier.SetAlertConfig(AlertConfig{WebhookURL: server.URL, CooldownSeconds: 60})
+
+	ctx := context.Background()
+	for i := 0; i < 50; i++ {
+		if !notifier.SendAlert(ctx, AlertWarning, "t", fmt.Sprintf("msg-%d", i)) {
+			t.Fatalf("alert %d should deliver", i)
+		}
+	}
+
+	now = now.Add(61 * time.Second)
+	if !notifier.SendAlert(ctx, AlertWarning, "t", "msg-after-cooldown") {
+		t.Fatal("alert after cooldown should deliver")
+	}
+	notifier.mu.Lock()
+	size := len(notifier.alertSent)
+	notifier.mu.Unlock()
+	if size != 1 {
+		t.Fatalf("alertSent size=%d want 1 (expired entries must be pruned)", size)
 	}
 }
