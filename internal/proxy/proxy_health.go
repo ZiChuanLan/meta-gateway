@@ -87,8 +87,14 @@ func (s *Service) recordChannelFailure(channelID int64) {
 		return
 	}
 	if count >= threshold {
-		if err := s.db.Channel.AutoDisable(channelID); err != nil {
+		transitioned, err := s.db.Channel.AutoDisable(channelID)
+		if err != nil {
 			log.Printf("proxy: auto disable channel_id=%d: %v", channelID, err)
+		} else if !transitioned {
+			// Another request already disabled this channel (or it was parked by
+			// its usage limit / disabled by hand). Do not fire a duplicate
+			// "auto disabled" alert.
+			log.Printf("proxy: channel_id=%d reached %d consecutive failures but is no longer enabled; skip alert", channelID, count)
 		} else if notifier := s.notifier.Load(); notifier != nil {
 			name := ""
 			if ch, err := s.db.Channel.GetByID(channelID); err == nil && ch != nil {
