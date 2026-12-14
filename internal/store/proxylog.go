@@ -184,6 +184,81 @@ func (s *ProxyLogStore) FailRate(since time.Time) (total, failed int) {
 	return total, failed
 }
 
+// FailChannelStat is one channel's share of failed relay requests.
+type FailChannelStat struct {
+	ChannelID   int64  `json:"channel_id"`
+	ChannelName string `json:"channel_name"`
+	Failed      int    `json:"failed"`
+}
+
+// TopFailingChannels returns the channels with the most failed relay requests
+// since the given time. Same counting rules as FailRate (merged attempts
+// excluded; failed = status >= 400 or non-empty error_brief). Feeds the detail
+// lines of request_fail_rate alert notifications so an operator can see which
+// channel is producing the failures.
+func (s *ProxyLogStore) TopFailingChannels(since time.Time, limit int) ([]FailChannelStat, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.db.Query(
+		`SELECT l.channel_id, COALESCE(c.name, ''), COUNT(*) AS n
+		 FROM proxy_logs l LEFT JOIN channels c ON c.id = l.channel_id
+		 WHERE l.created_at >= ? AND l.merged_into IS NULL
+		   AND (l.status >= 400 OR l.error_brief <> '')
+		 GROUP BY l.channel_id ORDER BY n DESC, l.channel_id LIMIT ?`,
+		sqliteUTC(since), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FailChannelStat
+	for rows.Next() {
+		var st FailChannelStat
+		if err := rows.Scan(&st.ChannelID, &st.ChannelName, &st.Failed); err != nil {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
+// FailBriefStat is one distinct failure summary and how often it occurred.
+type FailBriefStat struct {
+	Brief string `json:"brief"`
+	Count int    `json:"count"`
+}
+
+// TopFailBriefs returns the most common failure summaries since the given
+// time (error_brief when present, otherwise the HTTP status). Feeds the detail
+// lines of request_fail_rate alert notifications.
+func (s *ProxyLogStore) TopFailBriefs(since time.Time, limit int) ([]FailBriefStat, error) {
+	if limit <= 0 {
+		limit = 3
+	}
+	rows, err := s.db.Query(
+		`SELECT COALESCE(NULLIF(error_brief, ''), 'HTTP ' || status) AS brief, COUNT(*) AS n
+		 FROM proxy_logs
+		 WHERE created_at >= ? AND merged_into IS NULL
+		   AND (status >= 400 OR error_brief <> '')
+		 GROUP BY brief ORDER BY n DESC, brief LIMIT ?`,
+		sqliteUTC(since), limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FailBriefStat
+	for rows.Next() {
+		var st FailBriefStat
+		if err := rows.Scan(&st.Brief, &st.Count); err != nil {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out, rows.Err()
+}
+
 // LatencyHistogram aggregates the newest sampleSize proxy log latencies,
 // optionally restricted to an inclusive time window. A window makes the panel
 // answer "how slow was the last hour", not just "how slow is the tail".

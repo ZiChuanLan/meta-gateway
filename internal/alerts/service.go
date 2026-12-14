@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,7 +118,7 @@ func (s *Service) Tick(ctx context.Context) {
 		}
 		s.lastFiredAt[rule.ID] = now
 		if s.notifier != nil {
-			s.notifier.SendAlert(ctx, webhook.AlertLevel(rule.Level), fmt.Sprintf("告警规则: %s", rule.Name), fmt.Sprintf("规则 %q 触发: %s = %.3f (阈值 %s %.3f)", rule.Name, rule.Metric, value, rule.Operator, rule.Threshold))
+			s.notifier.SendAlert(ctx, webhook.AlertLevel(rule.Level), fmt.Sprintf("告警规则: %s", rule.Name), s.alertMessage(rule, value))
 		}
 		log.Printf("alerts: rule %q fired metric=%s value=%.3f threshold=%s %.3f", rule.Name, rule.Metric, value, rule.Operator, rule.Threshold)
 	}
@@ -228,6 +229,195 @@ func (s *Service) computeChannelError() float64 {
 		}
 	}
 	return 0
+}
+
+// maxDetailItems caps each detail list so a noisy incident still fits in one
+// Telegram / Bark message.
+const maxDetailItems = 10
+
+// alertMessage renders a fired rule together with the context an operator
+// needs to recognise the failure: which channels are involved, how bad it is
+// and what is affected. Without this the notification is just a number.
+func (s *Service) alertMessage(rule store.AlertRule, value float64) string {
+	msg := fmt.Sprintf("规则 %q 触发: %s = %.3f (阈值 %s %.3f)", rule.Name, rule.Metric, value, rule.Operator, rule.Threshold)
+	detail := s.ruleDetail(rule)
+	if detail == "" {
+		return msg
+	}
+	return msg + "\n" + detail
+}
+
+// ruleDetail builds the per-metric context lines for a fired rule.
+func (s *Service) ruleDetail(rule store.AlertRule) string {
+	switch rule.Metric {
+	case MetricChannelError:
+		return s.channelErrorDetail()
+	case MetricChannelAvailability:
+		return s.lowAvailabilityDetail(rule)
+	case MetricRequestFailRate, MetricErrorRate:
+		return s.failRateDetail(rule)
+	case MetricModelChangeRemoved, MetricModelChangeRoutes:
+		return s.modelChangeDetail()
+	}
+	return ""
+}
+
+// detailBlock joins lines into a bulleted block, capping the list so one very
+// broken metric cannot blow past the webhook message limit.
+func detailBlock(header string, lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	extra := 0
+	if len(lines) > maxDetailItems {
+		extra = len(lines) - maxDetailItems
+		lines = lines[:maxDetailItems]
+	}
+	out := header + ":\n- " + strings.Join(lines, "\n- ")
+	if extra > 0 {
+		out += fmt.Sprintf("\n- …另有 %d 项", extra)
+	}
+	return out
+}
+
+func (s *Service) channelNames() map[int64]string {
+	names := map[int64]string{}
+	channels, err := s.db.Channel.List()
+	if err != nil {
+		return names
+	}
+	for _, ch := range channels {
+		names[ch.ID] = ch.Name
+	}
+	return names
+}
+
+// channelErrorDetail lists the enabled channels whose latest probe failed,
+// including the failure category and when it was last probed.
+func (s *Service) channelErrorDetail() string {
+	rows, err := s.db.Query(
+		`SELECT id, name, COALESCE(last_probe_error, ''), COALESCE(last_probe_at, '')
+		 FROM channels
+		 WHERE status = 'enabled' AND last_probe_error <> '' AND last_probe_error <> ?
+		 ORDER BY id`, domain.CategoryProbeSlow)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var lines []string
+	for rows.Next() {
+		var id int64
+		var name, verdict, at string
+		if err := rows.Scan(&id, &name, &verdict, &at); err != nil {
+			continue
+		}
+		line := fmt.Sprintf("渠道 #%d %s: 探测失败 (%s)", id, name, verdict)
+		if t, err := time.Parse(time.RFC3339Nano, at); err == nil {
+			line += "，最近探测 " + t.UTC().Format("01-02 15:04 MST")
+		}
+		lines = append(lines, line)
+	}
+	return detailBlock("失败渠道", lines)
+}
+
+// lowAvailabilityDetail lists the channels with the lowest probe availability
+// over the rule's window.
+func (s *Service) lowAvailabilityDetail(rule store.AlertRule) string {
+	window := 24 * time.Hour
+	if rule.WindowSeconds > 0 {
+		window = time.Duration(rule.WindowSeconds) * time.Second
+	}
+	summaries, err := s.db.HealthHistory.Summaries(s.now().Add(-window))
+	if err != nil || len(summaries) == 0 {
+		return ""
+	}
+	sort.Slice(summaries, func(i, j int) bool {
+		if summaries[i].Availability != summaries[j].Availability {
+			return summaries[i].Availability < summaries[j].Availability
+		}
+		return summaries[i].ChannelID < summaries[j].ChannelID
+	})
+	names := s.channelNames()
+	var lines []string
+	for _, sum := range summaries {
+		if sum.Availability >= rule.Threshold && len(lines) > 0 {
+			break
+		}
+		name := names[sum.ChannelID]
+		lines = append(lines, fmt.Sprintf("渠道 #%d %s: 可用性 %.1f%% (%d/%d 次探测成功)",
+			sum.ChannelID, name, sum.Availability*100, sum.OK, sum.Total))
+	}
+	return detailBlock(fmt.Sprintf("可用性最低的渠道 (窗口 %s)", humanWindow(window)), lines)
+}
+
+// failRateDetail shows the request/failure counts behind request_fail_rate
+// plus the channels and error kinds that produced the failures.
+func (s *Service) failRateDetail(rule store.AlertRule) string {
+	window := time.Hour
+	if rule.WindowSeconds > 0 {
+		window = time.Duration(rule.WindowSeconds) * time.Second
+	}
+	since := s.now().Add(-window)
+	total, failed := s.db.ProxyLog.FailRate(since)
+	if total == 0 {
+		return ""
+	}
+	lines := []string{fmt.Sprintf("窗口内请求 %d 次，失败 %d 次", total, failed)}
+	if top, err := s.db.ProxyLog.TopFailingChannels(since, 5); err == nil {
+		for _, st := range top {
+			label := fmt.Sprintf("#%d", st.ChannelID)
+			if st.ChannelName != "" {
+				label += " " + st.ChannelName
+			}
+			lines = append(lines, fmt.Sprintf("失败最多的渠道: %s (%d 次)", label, st.Failed))
+		}
+	}
+	if briefs, err := s.db.ProxyLog.TopFailBriefs(since, 3); err == nil {
+		for _, b := range briefs {
+			lines = append(lines, fmt.Sprintf("常见错误: %s (%d 次)", b.Brief, b.Count))
+		}
+	}
+	return detailBlock(fmt.Sprintf("失败概况 (窗口 %s)", humanWindow(window)), lines)
+}
+
+// modelChangeDetail lists the pending upstream removals that triggered the
+// model_change_* gauges, with the routes they would break.
+func (s *Service) modelChangeDetail() string {
+	changes, err := s.db.ModelChanges()
+	if err != nil {
+		return ""
+	}
+	var lines []string
+	for _, it := range changes.Items {
+		if it.Kind != "removed" || it.Status != "pending" {
+			continue
+		}
+		label := fmt.Sprintf("#%d", it.ChannelID)
+		if it.ChannelName != "" {
+			label += " " + it.ChannelName
+		}
+		line := fmt.Sprintf("渠道 %s: 模型 %s 已消失", label, it.ModelName)
+		if len(it.Members) > 0 {
+			routes := make([]string, 0, len(it.Members))
+			for _, m := range it.Members {
+				routes = append(routes, m.RouteName)
+			}
+			line += fmt.Sprintf("，影响路由: %s", strings.Join(routes, ", "))
+		}
+		lines = append(lines, line)
+	}
+	return detailBlock("待确认移除的模型", lines)
+}
+
+func humanWindow(d time.Duration) string {
+	switch {
+	case d%time.Hour == 0 && d >= time.Hour:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	default:
+		return d.String()
+	}
 }
 
 // evalOperator compares value to threshold.
