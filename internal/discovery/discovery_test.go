@@ -182,7 +182,7 @@ func TestProbeRecoversAutoDisabledChannel(t *testing.T) {
 	db, service, channelID := setupService(t, upstream.URL, "openai-compatible")
 
 	// Park the channel via the auto-disable circuit.
-	if err := db.Channel.AutoDisable(channelID); err != nil {
+	if _, err := db.Channel.AutoDisable(channelID); err != nil {
 		t.Fatal(err)
 	}
 	channel, err := db.Channel.GetByID(channelID)
@@ -201,6 +201,36 @@ func TestProbeRecoversAutoDisabledChannel(t *testing.T) {
 	channel, err = db.Channel.GetByID(channelID)
 	if err != nil || channel.Status != domain.StatusEnabled {
 		t.Fatalf("channel not restored after healthy probe: %+v err=%v", channel, err)
+	}
+}
+
+// A channel parked by its own usage limit is still over budget. A healthy
+// probe must not revive it — that would leak one more over-budget request on
+// every recovery cycle — and the usage marker must stay in place.
+func TestProbeDoesNotRecoverUsageLimitParkedChannel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":[{"id":"model-a"}]}`)
+	}))
+	defer upstream.Close()
+	db, service, channelID := setupService(t, upstream.URL, "openai-compatible")
+
+	if _, err := db.Exec(`UPDATE channels SET status = ?, usage_limit_hit = 'cost', usage_limit_hit_at = datetime('now') WHERE id = ?`,
+		domain.StatusAutoDisabled, channelID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := service.Probe(t.Context(), channelID)
+	if err != nil {
+		t.Fatalf("probe failed: %v", err)
+	}
+	if result.ChannelID != channelID {
+		t.Fatalf("probe=%+v", result)
+	}
+	channel, err := db.Channel.GetByID(channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channel.Status != domain.StatusAutoDisabled || channel.UsageLimitHit != "cost" {
+		t.Fatalf("channel = %q/%q, want it still parked by its usage limit", channel.Status, channel.UsageLimitHit)
 	}
 }
 

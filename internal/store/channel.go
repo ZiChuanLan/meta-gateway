@@ -344,7 +344,11 @@ func (s *ChannelStore) ListEnabled() ([]domain.Channel, error) {
 // ListAutoDisabled returns channels currently parked by the auto-disable
 // circuit (recovery-probe candidates).
 func (s *ChannelStore) ListAutoDisabled() ([]domain.Channel, error) {
-	rows, err := s.db.Query(`SELECT `+channelSelectColumns+` FROM channels WHERE status = ? ORDER BY id`, domain.StatusAutoDisabled)
+	// Channels parked by their usage limit are not candidates for probe
+	// recovery: a healthy probe would immediately re-enable them and leak one
+	// more over-budget request per cycle. They are released by raising the
+	// limit (ChannelStore.Update) or by a manual enable.
+	rows, err := s.db.Query(`SELECT `+channelSelectColumns+` FROM channels WHERE status = ? AND COALESCE(usage_limit_hit, '') = '' ORDER BY id`, domain.StatusAutoDisabled)
 	if err != nil {
 		return nil, fmt.Errorf("channel list auto disabled: %w", err)
 	}
@@ -443,8 +447,12 @@ func (s *ChannelStore) Update(c *domain.Channel) error {
 			Scan(&usedCost, &usedTokens); err != nil {
 			return fmt.Errorf("channel update usage: %w", err)
 		}
+		// Only a channel parked by its own usage limit (hit marker set) is
+		// released by the new limit. A channel auto-disabled by the failure
+		// circuit stays disabled until it is probed healthy or enabled by hand.
+		wasUsageParked := hit != ""
 		hit, hitAt = "", ""
-		if prevStatus == domain.StatusAutoDisabled && !ExceedsUsageLimit(usedCost, usedTokens, c.UsageLimitCost, c.UsageLimitTokens) {
+		if wasUsageParked && prevStatus == domain.StatusAutoDisabled && !ExceedsUsageLimit(usedCost, usedTokens, c.UsageLimitCost, c.UsageLimitTokens) {
 			status = domain.StatusEnabled
 		}
 	}
@@ -521,27 +529,33 @@ func (s *ChannelStore) Delete(id int64) error {
 // RecordProbeSuccess marks the channel as recently verified by discovery/probe.
 // AutoDisable marks a channel auto_disabled unless it is already manually
 // disabled (manual intent wins). No-op when the channel is enabled.
-func (s *ChannelStore) AutoDisable(channelID int64) error {
+// It returns true only when the channel actually transitioned to auto_disabled
+// (false when it was already disabled / auto-disabled), so callers can avoid
+// duplicate notifications.
+func (s *ChannelStore) AutoDisable(channelID int64) (bool, error) {
 	res, err := s.db.Exec(`UPDATE channels SET status = ?, consecutive_failures = 0 WHERE id = ? AND status = ?`,
 		domain.StatusAutoDisabled, channelID, domain.StatusEnabled)
 	if err != nil {
-		return fmt.Errorf("channel auto disable: %w", err)
+		return false, fmt.Errorf("channel auto disable: %w", err)
 	}
 	// Also clear per-member cooldowns so recovery probing is not blocked.
 	affected, _ := res.RowsAffected()
 	if affected > 0 {
 		if _, err := s.db.Exec(`UPDATE route_members SET cooldown_until = NULL WHERE channel_id = ?`, channelID); err != nil {
-			return fmt.Errorf("channel auto disable clear cooldown: %w", err)
+			return true, fmt.Errorf("channel auto disable clear cooldown: %w", err)
 		}
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // RecoverAutoDisabled restores an auto-disabled channel and its automatically
 // parked route members to enabled. It returns true when the channel was
-// actually transitioned (was auto-disabled).
+// actually transitioned (was auto-disabled). Channels parked by their own
+// usage limit (usage_limit_hit set) are left alone: they must be released by
+// raising the limit, not by a successful probe.
 func (s *ChannelStore) RecoverAutoDisabled(channelID int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE channels SET status = ? WHERE id = ? AND status = ?`,
+	res, err := s.db.Exec(`UPDATE channels SET status = ? WHERE id = ? AND status = ? AND COALESCE(usage_limit_hit, '') = ''`,
 		domain.StatusEnabled, channelID, domain.StatusAutoDisabled)
 	if err != nil {
 		return false, fmt.Errorf("channel recover: %w", err)

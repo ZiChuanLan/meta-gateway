@@ -60,7 +60,7 @@ func TestApplyManualIntentDisableResetsHealth(t *testing.T) {
 	if _, err := db.Channel.RecordRelayFailure(channelID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Channel.AutoDisable(channelID); err != nil {
+	if _, err := db.Channel.AutoDisable(channelID); err != nil {
 		t.Fatal(err)
 	}
 
