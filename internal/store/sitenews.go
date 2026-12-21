@@ -143,7 +143,9 @@ func (db *DB) SiteAnnouncements(limit int) ([]SiteAnnouncement, error) {
 // notice board the gateway can read, how many of them have said something, and
 // when the gateway last read any of them.
 func (db *DB) SiteNewsStatus() (reported int, lastFetched string, err error) {
-	row := db.QueryRow(`SELECT COUNT(DISTINCT site_id), COALESCE(MAX(fetched_at),'') FROM site_announcements`)
+	row := db.QueryRow(`SELECT COUNT(DISTINCT a.site_id), COALESCE(MAX(a.fetched_at), '')
+		FROM site_announcements a JOIN sites s ON s.id = a.site_id
+		WHERE s.site_news_enabled = 1`)
 	if err := row.Scan(&reported, &lastFetched); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, "", fmt.Errorf("site news: status: %w", err)
 	}

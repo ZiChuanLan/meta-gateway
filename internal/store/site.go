@@ -62,7 +62,7 @@ func (s *SiteStore) invalidate(id int64) {
 // siteSelectColumns is the one projection of a site row. Both List and GetByID
 // select it so a column cannot be added to one query and silently stay zero in
 // the other — the failure mode the channel projections already cost us once.
-const siteSelectColumns = `id, name, base_url, platform, status,
+const siteSelectColumns = `id, name, base_url, platform, status, site_news_enabled,
 	probe_source_kind, probe_source_url, probe_auto, probe_source_config, probe_source_enabled, probe_last_run_at, probe_last_error,
 	call_policy, keepalive_enabled, keepalive_idle_days, keepalive_safety_margin_days,
 	keepalive_model, keepalive_prompt, keepalive_max_tokens, keepalive_daily_cap, keepalive_quiet_hours,
@@ -73,8 +73,8 @@ const siteSelectColumns = `id, name, base_url, platform, status,
 func scanSite(scanner interface {
 	Scan(dest ...any) error
 }, r *domain.Site) error {
-	var probeEnabled, probeAuto, keepaliveEnabled sql.NullInt64
-	if err := scanner.Scan(&r.ID, &r.Name, &r.BaseURL, &r.Platform, &r.Status,
+	var probeEnabled, probeAuto, keepaliveEnabled, siteNewsEnabled sql.NullInt64
+	if err := scanner.Scan(&r.ID, &r.Name, &r.BaseURL, &r.Platform, &r.Status, &siteNewsEnabled,
 		&r.ProbeSourceKind, &r.ProbeSourceURL, &probeAuto, &r.ProbeSourceConfig, &probeEnabled,
 		scanNullTime(&r.ProbeLastRunAt), &r.ProbeLastError,
 		&r.CallPolicy, &keepaliveEnabled, &r.KeepaliveIdleDays, &r.KeepaliveSafetyMarginDays,
@@ -82,6 +82,7 @@ func scanSite(scanner interface {
 		scanTime(&r.CreatedAt), scanTime(&r.UpdatedAt)); err != nil {
 		return err
 	}
+	r.SiteNewsEnabled = siteNewsEnabled.Int64 != 0
 	r.ProbeSourceEnabled = probeEnabled.Int64 != 0
 	r.ProbeAuto = probeAuto.Int64 != 0
 	r.KeepaliveEnabled = keepaliveEnabled.Int64 != 0
@@ -173,6 +174,37 @@ func (s *SiteStore) Update(site *domain.Site) error {
 	return nil
 }
 
+// SetSiteNewsEnabled flips the per-site notice-board collection switch. It is
+// a dedicated method for the same reason UpdateCallPolicy is: the site form
+// does not carry this column, so saving that form must not blank it.
+func (s *SiteStore) SetSiteNewsEnabled(id int64, enabled bool) (bool, error) {
+	res, err := s.db.Exec(`UPDATE sites SET site_news_enabled = ?, updated_at = datetime('now') WHERE id = ?`, boolInt(enabled), id)
+	if err != nil {
+		return false, fmt.Errorf("site news enabled: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, nil
+	}
+	if affected > 0 {
+		s.invalidate(id)
+		_, _ = s.GetByID(id)
+		return true, nil
+	}
+	// SQLite can report zero changed rows when the stored value already matches;
+	// distinguish "already at this value" from a missing site before answering.
+	var found int
+	if err := s.db.QueryRow(`SELECT 1 FROM sites WHERE id = ?`, id).Scan(&found); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, fmt.Errorf("site news enabled: %w", err)
+	}
+	s.invalidate(id)
+	_, _ = s.GetByID(id)
+	return true, nil
+}
+
 func (s *SiteStore) Delete(id int64) error {
 	// Channels cascade from sites (ON DELETE CASCADE).
 	// Empty routes without remaining members are cleaned to avoid ghost models.
@@ -181,6 +213,11 @@ func (s *SiteStore) Delete(id int64) error {
 		return fmt.Errorf("site delete begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// Announcements are keyed by site_id without a foreign key, so they do not
+	// cascade with the site row.
+	if _, err := tx.Exec(`DELETE FROM site_announcements WHERE site_id = ?`, id); err != nil {
+		return fmt.Errorf("site delete announcements: %w", err)
+	}
 	if _, err := tx.Exec(`DELETE FROM sites WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("site delete: %w", err)
 	}

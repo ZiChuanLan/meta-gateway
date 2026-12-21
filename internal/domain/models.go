@@ -74,13 +74,17 @@ const (
 
 // Site represents an upstream API provider.
 type Site struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	BaseURL   string    `json:"base_url"`
-	Platform  string    `json:"platform"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID       int64  `json:"id"`
+	Name     string `json:"name"`
+	BaseURL  string `json:"base_url"`
+	Platform string `json:"platform"`
+	Status   string `json:"status"`
+	// SiteNewsEnabled controls whether the site's public notice board is polled.
+	// It defaults to on and is turned off when the site's last connection is
+	// deleted (or by the operator in the console).
+	SiteNewsEnabled bool      `json:"site_news_enabled"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 
 	// External probe source: the site's own public probe data (an Uptime Kuma
 	// status page) and/or its public price table (New-API /api/pricing), so

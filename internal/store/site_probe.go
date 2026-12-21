@@ -362,9 +362,16 @@ func (db *DB) ListUnusedSites() ([]domain.Site, error) {
 // DeleteUnusedSite removes a site nothing routes through. The check is repeated
 // inside the statement rather than trusted from the caller: a channel created
 // between the listing and the delete would otherwise be silently cascaded away
-// (the site_id foreign keys are ON DELETE CASCADE).
+// (the site_id foreign keys are ON DELETE CASCADE). The stored announcements
+// are removed in the same transaction because site_announcements has no
+// foreign key to sites.
 func (db *DB) DeleteUnusedSite(siteID int64) (bool, error) {
-	res, err := db.Exec(`DELETE FROM sites WHERE id = ?
+	tx, err := db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("site probe: delete unused site begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`DELETE FROM sites WHERE id = ?
 		AND NOT EXISTS (SELECT 1 FROM channels WHERE site_id = ?)
 		AND NOT EXISTS (SELECT 1 FROM credentials WHERE site_id = ?)`, siteID, siteID, siteID)
 	if err != nil {
@@ -373,6 +380,14 @@ func (db *DB) DeleteUnusedSite(siteID int64) (bool, error) {
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return false, nil
+	}
+	if affected > 0 {
+		if _, err := tx.Exec(`DELETE FROM site_announcements WHERE site_id = ?`, siteID); err != nil {
+			return false, fmt.Errorf("site probe: delete unused site announcements: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("site probe: delete unused site commit: %w", err)
 	}
 	if affected > 0 {
 		db.Site.invalidate(siteID)

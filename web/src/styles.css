@@ -7742,6 +7742,25 @@ label.check input[type="checkbox"]:not(.switch) {
 /* Upstream notices: what the sites say about themselves. A headline feed, not a
    table — one site name, one sentence, one timestamp per row — so it reads in
    the half-row it shares with the usage ranking. */
+.site-news-site-toggle {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+.site-news-muted {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 10px;
+  font-size: 11px;
+}
+.site-news-muted-site {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
 .site-news-actions {
   display: inline-flex;
   align-items: center;

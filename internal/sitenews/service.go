@@ -99,11 +99,21 @@ type SiteCoverage struct {
 	Reported int `json:"reported"`
 }
 
+// SiteRef identifies one muted upstream site so the console can offer to
+// resume its collection.
+type SiteRef struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
 // Feed is what the console renders.
 type Feed struct {
-	Items       []store.SiteAnnouncement `json:"items"`
-	Sites       SiteCoverage             `json:"sites"`
-	LastFetched string                   `json:"last_fetched,omitempty"`
+	Items []store.SiteAnnouncement `json:"items"`
+	Sites SiteCoverage             `json:"sites"`
+	// DisabledSites are board-readable sites the operator muted. They are not
+	// polled, but stay listed so the console can switch collection back on.
+	DisabledSites []SiteRef `json:"disabled_sites,omitempty"`
+	LastFetched   string    `json:"last_fetched,omitempty"`
 }
 
 // RefreshResult is what one round did, for the manual button and the log.
@@ -129,32 +139,52 @@ func (s *Service) Feed(limit int) (Feed, error) {
 	if err != nil {
 		return Feed{}, err
 	}
-	readable, err := s.readableSites()
+	readable, disabled, err := s.boardSites()
 	if err != nil {
 		return Feed{}, err
 	}
 	return Feed{
-		Items:       items,
-		Sites:       SiteCoverage{Readable: len(readable), Reported: reported},
-		LastFetched: last,
+		Items:         items,
+		Sites:         SiteCoverage{Readable: len(readable), Reported: reported},
+		DisabledSites: disabled,
+		LastFetched:   last,
 	}, nil
 }
 
-// readableSites lists the configured sites whose notice board this gateway can
-// read. The platform decides, exactly as it does for the probe sources: an
-// operator should not have to type /api/status anywhere.
-func (s *Service) readableSites() ([]domain.Site, error) {
+// boardSites lists every configured site whose notice board this gateway can
+// read, splitting them into the ones currently polled and the muted ones. The
+// platform decides, exactly as it does for the probe sources: an operator
+// should not have to type /api/status anywhere.
+func (s *Service) boardSites() (readable []domain.Site, disabled []SiteRef, err error) {
 	sites, err := s.db.Site.List()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]domain.Site, 0, len(sites))
+	readable = make([]domain.Site, 0, len(sites))
 	for _, site := range sites {
-		if _, _, ok := boardURL(site); ok {
-			out = append(out, site)
+		if _, _, ok := boardURL(site); !ok {
+			continue
 		}
+		if !site.SiteNewsEnabled {
+			disabled = append(disabled, SiteRef{ID: site.ID, Name: site.Name})
+			continue
+		}
+		readable = append(readable, site)
 	}
-	return out, nil
+	return readable, disabled, nil
+}
+
+// readableSites lists the configured sites whose notice board this gateway can
+// read and that are not muted.
+func (s *Service) readableSites() ([]domain.Site, error) {
+	readable, _, err := s.boardSites()
+	return readable, err
+}
+
+// SetSiteEnabled flips the per-site collection switch. It reports false when
+// no site carries that id.
+func (s *Service) SetSiteEnabled(siteID int64, enabled bool) (bool, error) {
+	return s.db.Site.SetSiteNewsEnabled(siteID, enabled)
 }
 
 // boardURL resolves the site's notice board, or reports that it has none.

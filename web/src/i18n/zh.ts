@@ -808,6 +808,11 @@ export const zh: Dict = {
   "dashboard.siteNews.new": "新",
   "dashboard.siteNews.details": "查看原文",
   "dashboard.siteNews.expandHint": "点击展开或收起全文",
+  "dashboard.siteNews.block": "屏蔽此站点",
+  "dashboard.siteNews.restore": "恢复采集",
+  "dashboard.siteNews.blocked": "已屏蔽 {site} 的公告采集",
+  "dashboard.siteNews.restored": "已恢复 {site} 的公告采集",
+  "dashboard.siteNews.mutedSites": "已屏蔽站点：",
   "dashboard.siteNews.sourceHint":
     "来自各站点公开的 /api/status 公告：只读、不登录、不消耗 token。",
   "dashboard.topModelsEmpty": "所选时间区间内没有模型流量。",

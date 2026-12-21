@@ -64,6 +64,18 @@ export function SiteNewsPanel() {
       void queryClient.invalidateQueries({ queryKey: ["site-news"] });
     },
   });
+  const setEnabled = useMutation({
+    mutationFn: (input: { siteId: number; siteName: string; enabled: boolean }) =>
+      api(client!).setSiteNewsEnabled(input.siteId, input.enabled),
+    onSuccess: (_result, input) => {
+      setNotice(
+        t(input.enabled ? "dashboard.siteNews.restored" : "dashboard.siteNews.blocked", {
+          site: input.siteName,
+        }),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["site-news"] });
+    },
+  });
 
   const items = feed.data?.items ?? [];
   const fetchedAt = feed.dataUpdatedAt;
@@ -80,6 +92,8 @@ export function SiteNewsPanel() {
   const seenTime = seenAt ? new Date(seenAt).getTime() : 0;
   const isNew = (item: SiteAnnouncement) => new Date(item.first_seen_at).getTime() > seenTime;
   const coverage = feed.data?.sites;
+  const disabledSites = feed.data?.disabled_sites ?? [];
+  const disabledIds = new Set(disabledSites.map((site) => site.id));
 
   return (
     <Panel className="cockpit-panel cockpit-news-panel">
@@ -126,6 +140,22 @@ export function SiteNewsPanel() {
               <li key={item.id} className={`site-news-item${fresh ? " is-new" : ""}`}>
                 <div className="site-news-head">
                   <span className="site-news-site">{item.site_name || `#${item.site_id}`}</span>
+                  {!disabledIds.has(item.site_id) ? (
+                    <Button
+                      variant="quiet"
+                      className="site-news-site-toggle"
+                      disabled={setEnabled.isPending}
+                      onClick={() =>
+                        setEnabled.mutate({
+                          siteId: item.site_id,
+                          siteName: item.site_name || `#${item.site_id}`,
+                          enabled: false,
+                        })
+                      }
+                    >
+                      {t("dashboard.siteNews.block")}
+                    </Button>
+                  ) : null}
                   {fresh ? (
                     <span className="site-news-badge">{t("dashboard.siteNews.new")}</span>
                   ) : null}
@@ -147,6 +177,26 @@ export function SiteNewsPanel() {
             );
           })}
         </ul>
+      ) : null}
+      {disabledSites.length > 0 ? (
+        <div className="site-news-muted">
+          <span className="panel-muted">{t("dashboard.siteNews.mutedSites")}</span>
+          {disabledSites.map((site) => (
+            <span key={site.id} className="site-news-muted-site">
+              {site.name}
+              <Button
+                variant="quiet"
+                className="site-news-site-toggle"
+                disabled={setEnabled.isPending}
+                onClick={() =>
+                  setEnabled.mutate({ siteId: site.id, siteName: site.name, enabled: true })
+                }
+              >
+                {t("dashboard.siteNews.restore")}
+              </Button>
+            </span>
+          ))}
+        </div>
       ) : null}
 
       <p className="panel-muted site-news-foot">{t("dashboard.siteNews.sourceHint")}</p>

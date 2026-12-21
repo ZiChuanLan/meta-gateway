@@ -874,6 +874,11 @@ export const en: Dict = {
   "dashboard.siteNews.new": "new",
   "dashboard.siteNews.details": "Open link",
   "dashboard.siteNews.expandHint": "Click to expand or collapse the full text",
+  "dashboard.siteNews.block": "Mute site",
+  "dashboard.siteNews.restore": "Resume",
+  "dashboard.siteNews.blocked": "Muted notices from {site}",
+  "dashboard.siteNews.restored": "Resumed notices from {site}",
+  "dashboard.siteNews.mutedSites": "Muted sites:",
   "dashboard.siteNews.sourceHint":
     "Read from each site's public /api/status notice board: no login, no tokens.",
   "dashboard.topModelsEmpty": "No model traffic in the last 24 hours.",

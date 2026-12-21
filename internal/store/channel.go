@@ -22,6 +22,10 @@ type ChannelStore struct {
 	// site's check-in schedule with a direct UPDATE, which the credential cache
 	// would otherwise keep serving as still enabled.
 	onCredentialsChanged func()
+	// onSitesChanged is wired by DB: channel create/delete can flip the site's
+	// site_news_enabled flag with a direct UPDATE, which the site cache would
+	// otherwise keep serving with the old value.
+	onSitesChanged func()
 }
 
 // channelSelectColumns is the one projection of a channel row: exactly the
@@ -399,12 +403,39 @@ func (s *ChannelStore) Create(c *domain.Channel) (int64, error) {
 	if strings.TrimSpace(c.ModelSyncMode) == "" {
 		syncMode = s.defaultModelSyncMode()
 	}
-	res, err := s.db.Exec(`INSERT INTO channels (site_id, credential_id, name, base_url, models_csv, group_name, priority, weight, status, type_hint, max_reasoning_effort, payload_rules, max_concurrent, non_stream_timeout_seconds, stream_policy, proxy_url, upstream_path_override, upstream_path_map, upstream_request_map, upstream_response_map, header_override, system_prompt, retry_config, stable_first, model_sync_mode, call_policy, keepalive_enabled, keepalive_idle_days, usage_limit_cost, usage_limit_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("channel create begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.Exec(`INSERT INTO channels (site_id, credential_id, name, base_url, models_csv, group_name, priority, weight, status, type_hint, max_reasoning_effort, payload_rules, max_concurrent, non_stream_timeout_seconds, stream_policy, proxy_url, upstream_path_override, upstream_path_map, upstream_request_map, upstream_response_map, header_override, system_prompt, retry_config, stable_first, model_sync_mode, call_policy, keepalive_enabled, keepalive_idle_days, usage_limit_cost, usage_limit_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.SiteID, c.CredentialID, c.Name, c.BaseURL, c.ModelsCSV, c.GroupName, c.Priority, c.Weight, c.Status, c.TypeHint, c.MaxReasoningEffort, c.PayloadRules, c.MaxConcurrent, c.NonStreamTimeoutSeconds, c.StreamPolicy, c.ProxyURL, c.UpstreamPathOverride, c.UpstreamPathMap, c.UpstreamRequestMap, c.UpstreamResponseMap, c.HeaderOverride, c.SystemPrompt, c.RetryConfig, boolInt(c.StableFirst), syncMode, c.CallPolicy, optionalBoolValue(c.KeepaliveEnabled), c.KeepaliveIdleDays, c.UsageLimitCost, c.UsageLimitTokens)
 	if err != nil {
 		return 0, fmt.Errorf("channel create: %w", err)
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	// A connection on the site restores notice-board collection that deleting
+	// the last connection turned off. Only when this is the site's sole
+	// channel: a site muted by hand while other connections remain keeps its
+	// mute when another connection is added.
+	if c.SiteID != nil && *c.SiteID > 0 {
+		if _, err := tx.Exec(`UPDATE sites SET site_news_enabled = 1, updated_at = datetime('now')
+			WHERE id = ? AND site_news_enabled = 0
+			  AND NOT EXISTS (SELECT 1 FROM channels WHERE site_id = ? AND id <> ?)`,
+			*c.SiteID, *c.SiteID, id); err != nil {
+			return 0, fmt.Errorf("channel create site news: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("channel create commit: %w", err)
+	}
+	if c.SiteID != nil && *c.SiteID > 0 && s.onSitesChanged != nil {
+		s.onSitesChanged()
+	}
+	return id, nil
 }
 
 // defaultModelSyncMode is the Admin-configured mode for channels created
@@ -463,8 +494,8 @@ func (s *ChannelStore) Update(c *domain.Channel) error {
 	return nil
 }
 
-// Delete removes a channel, and with it the site's check-in schedule when this
-// was the site's last channel.
+// Delete removes a channel, and with it the site's check-in schedule and
+// site-news collection when this was the site's last channel.
 //
 // The credential a check-in runs with (and its cookie/token) lives on the site,
 // not on the channel, so deleting a connection used to leave checkin_enabled=1
@@ -505,6 +536,13 @@ func (s *ChannelStore) Delete(id int64) error {
 			siteID.Int64, siteID.Int64, siteID.Int64, externalCheckinPlatform); err != nil {
 			return fmt.Errorf("channel delete checkin cleanup: %w", err)
 		}
+		if _, err := tx.Exec(`UPDATE sites SET site_news_enabled = 0, updated_at = datetime('now')
+			WHERE id = ? AND site_news_enabled = 1
+			  AND NOT EXISTS (SELECT 1 FROM channels WHERE site_id = ?)
+			  AND platform <> ?`,
+			siteID.Int64, siteID.Int64, externalCheckinPlatform); err != nil {
+			return fmt.Errorf("channel delete site news cleanup: %w", err)
+		}
 	}
 	if _, err := tx.Exec(`DELETE FROM routes WHERE id NOT IN (SELECT DISTINCT route_id FROM route_members)`); err != nil {
 		return fmt.Errorf("channel delete empty routes: %w", err)
@@ -514,6 +552,9 @@ func (s *ChannelStore) Delete(id int64) error {
 	}
 	if siteID.Valid && s.onCredentialsChanged != nil {
 		s.onCredentialsChanged()
+	}
+	if siteID.Valid && s.onSitesChanged != nil {
+		s.onSitesChanged()
 	}
 	return nil
 }

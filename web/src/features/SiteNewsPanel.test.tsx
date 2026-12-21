@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { act } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n";
@@ -28,7 +28,7 @@ const item = (overrides: Record<string, unknown> = {}) => ({
 function setup(feed: Record<string, unknown>) {
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (input: RequestInfo | URL) => {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), "http://localhost").pathname;
       if (path === "/admin/site-news") return response(feed);
       if (path === "/admin/site-news/refresh") {
@@ -39,6 +39,11 @@ function setup(feed: Record<string, unknown>) {
           added: 0,
           at: "2026-10-09T17:00:00Z",
         });
+      }
+      if (path.startsWith("/admin/site-news/sites/")) {
+        const siteId = Number(path.split("/").pop());
+        const body = JSON.parse(String(init?.body ?? "{}")) as { enabled?: boolean };
+        return response({ site_id: siteId, enabled: body.enabled });
       }
       return response({ error: `unexpected ${path}` }, 500);
     }),
@@ -112,5 +117,39 @@ describe("upstream notices panel", () => {
     setup({ items: [], sites: { readable: 22, reported: 0 } });
     await waitFor(() => expect(screen.getByText("还没有抓到站点公告。")).toBeTruthy());
     expect(screen.getByText("22 个站点可读 · 0 个有公告")).toBeTruthy();
+  });
+
+  it("mutes a site from its notice row and resumes it from the muted list", async () => {
+    setup({ items: [item()], sites: { readable: 1, reported: 1 } });
+    await waitFor(() => expect(screen.getByText("WONG")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "屏蔽此站点" }));
+    await waitFor(() => {
+      const call = vi.mocked(fetch).mock.calls.find(([input, init]) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        return path === "/admin/site-news/sites/3" && init?.method === "PUT";
+      });
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ enabled: false });
+    });
+    await waitFor(() => expect(screen.getByText("已屏蔽 WONG 的公告采集")).toBeTruthy());
+  });
+
+  it("offers to resume collection for a muted site", async () => {
+    setup({
+      items: [],
+      sites: { readable: 0, reported: 0 },
+      disabled_sites: [{ id: 3, name: "WONG" }],
+    });
+    await waitFor(() => expect(screen.getByText("已屏蔽站点：")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "恢复采集" }));
+    await waitFor(() => {
+      const call = vi.mocked(fetch).mock.calls.find(([input, init]) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        return path === "/admin/site-news/sites/3" && init?.method === "PUT";
+      });
+      expect(call).toBeTruthy();
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ enabled: true });
+    });
+    await waitFor(() => expect(screen.getByText("已恢复 WONG 的公告采集")).toBeTruthy());
   });
 });

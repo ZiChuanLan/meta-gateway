@@ -31,6 +31,7 @@ func NewSiteNewsHandler(service *sitenews.Service, scheduler *sitenews.Scheduler
 func (h *SiteNewsHandler) Register(r chi.Router) {
 	r.Get("/site-news", h.feed)
 	r.Post("/site-news/refresh", h.refresh)
+	r.Put("/site-news/sites/{siteId}", h.setSiteEnabled)
 }
 
 // feed returns the stored announcements. The console renders exactly this: the
@@ -67,4 +68,37 @@ func (h *SiteNewsHandler) refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+type siteNewsSiteToggle struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// setSiteEnabled mutes or resumes collection for one site. Muting stops the
+// poller from reading the board and keeps the stored feed intact; resuming
+// collects again on the next round (or the console's fetch button).
+func (h *SiteNewsHandler) setSiteEnabled(w http.ResponseWriter, r *http.Request) {
+	siteID, ok := pathID(w, r, "siteId")
+	if !ok {
+		return
+	}
+	var request siteNewsSiteToggle
+	if err := decodeJSON(w, r, &request, 0, false); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if request.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "missing enabled")
+		return
+	}
+	found, err := h.service.SetSiteEnabled(siteID, *request.Enabled)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "site not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"site_id": siteID, "enabled": *request.Enabled})
 }
