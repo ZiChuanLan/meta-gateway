@@ -2,6 +2,7 @@ package alerts
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,11 +13,13 @@ import (
 
 // recordingNotifier captures SendAlert invocations.
 type recordingNotifier struct {
-	alerts []string
+	alerts   []string
+	messages []string
 }
 
-func (n *recordingNotifier) SendAlert(_ context.Context, _ webhook.AlertLevel, _ string, _ string) bool {
+func (n *recordingNotifier) SendAlert(_ context.Context, _ webhook.AlertLevel, title string, message string) bool {
 	n.alerts = append(n.alerts, "alert")
+	n.messages = append(n.messages, title+"\n"+message)
 	return true
 }
 
@@ -126,5 +129,133 @@ func TestTickFiresAfterSustained(t *testing.T) {
 	s.Tick(ctx)
 	if len(rec.alerts) != 2 {
 		t.Fatalf("alert fired after condition cleared: %d", len(rec.alerts))
+	}
+}
+
+// TestAlertMessageIncludesFailRateDetail: a request_fail_rate notification must
+// name the channels and error kinds behind the number, otherwise the operator
+// cannot tell what actually broke.
+func TestAlertMessageIncludesFailRateDetail(t *testing.T) {
+	db, err := store.OpenTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	channelID, err := db.Channel.Create(&domain.Channel{Name: "野鸡站", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ProxyLog.Insert(&domain.ProxyLog{RequestID: "f1", ChannelID: channelID, Status: 502, ErrorBrief: "upstream_status_502"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ProxyLog.Insert(&domain.ProxyLog{RequestID: "o1", ChannelID: channelID, Status: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AlertRule.Upsert(&store.AlertRule{
+		Name: "fail rate", Metric: MetricRequestFailRate, Operator: "gt",
+		Threshold: 0.1, WindowSeconds: 3600, CooldownSeconds: 900,
+		Level: "warning", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingNotifier{}
+	s := New(db, nil)
+	s.notifier = rec
+	s.Tick(context.Background())
+	if len(rec.messages) != 1 {
+		t.Fatalf("alerts fired: %d", len(rec.messages))
+	}
+	msg := rec.messages[0]
+	for _, want := range []string{"窗口内请求 2 次，失败 1 次", "野鸡站", "upstream_status_502"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("notification missing %q:\n%s", want, msg)
+		}
+	}
+}
+
+// TestAlertMessageIncludesChannelErrorDetail: channel_error notifications list
+// the failing channels with their probe failure category.
+func TestAlertMessageIncludesChannelErrorDetail(t *testing.T) {
+	db, err := store.OpenTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	channelID, err := db.Channel.Create(&domain.Channel{Name: "野鸡站", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Channel.RecordProbeFailure(channelID, time.Now(), domain.CategoryUpstreamFailure); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AlertRule.Upsert(&store.AlertRule{
+		Name: "probe fail", Metric: MetricChannelError, Operator: "eq",
+		Threshold: 1, WindowSeconds: 300, CooldownSeconds: 900,
+		Level: "error", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingNotifier{}
+	s := New(db, nil)
+	s.notifier = rec
+	s.Tick(context.Background())
+	if len(rec.messages) != 1 {
+		t.Fatalf("alerts fired: %d", len(rec.messages))
+	}
+	msg := rec.messages[0]
+	for _, want := range []string{"野鸡站", "探测失败 (upstream_failure)"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("notification missing %q:\n%s", want, msg)
+		}
+	}
+}
+
+// TestAlertMessageIncludesModelChangeDetail: model_change_removed notifications
+// name the channel, the vanished model and the routes it affects.
+func TestAlertMessageIncludesModelChangeDetail(t *testing.T) {
+	db, err := store.OpenTest(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	channelID, err := db.Channel.Create(&domain.Channel{
+		Name: "野鸡站", Status: domain.StatusEnabled, ModelSyncMode: domain.ModelSyncModeManual,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := db.DiscoveredModel.Reconcile(ctx, store.ReconcileInput{ChannelID: channelID, Models: []string{"gone-model", "keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	routeID, err := db.Route.Create(&domain.Route{ModelPattern: "gone-model", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RouteMember.Create(&domain.RouteMember{RouteID: routeID, ChannelID: channelID, Weight: 100, Enabled: true, Auto: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DiscoveredModel.Reconcile(ctx, store.ReconcileInput{ChannelID: channelID, Models: []string{"keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AlertRule.Upsert(&store.AlertRule{
+		Name: "model removed", Metric: MetricModelChangeRemoved, Operator: "gt",
+		Threshold: 0, WindowSeconds: 3600, CooldownSeconds: 900,
+		Level: "warning", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recordingNotifier{}
+	s := New(db, nil)
+	s.notifier = rec
+	s.Tick(ctx)
+	if len(rec.messages) != 1 {
+		t.Fatalf("alerts fired: %d", len(rec.messages))
+	}
+	msg := rec.messages[0]
+	for _, want := range []string{"野鸡站", "gone-model", "影响路由: gone-model"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("notification missing %q:\n%s", want, msg)
+		}
 	}
 }

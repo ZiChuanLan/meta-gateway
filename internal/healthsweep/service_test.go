@@ -3,6 +3,7 @@ package healthsweep
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -96,6 +97,46 @@ func TestProbeCategoryRedacts(t *testing.T) {
 	}
 	if got := probeCategory(nil); got != "" {
 		t.Fatalf("nil error category=%q", got)
+	}
+}
+
+func TestProbeAlertDetailIsSelfExplanatory(t *testing.T) {
+	cases := []struct {
+		state     string
+		latency   int
+		threshold int
+		errCat    string
+		prev      string
+		want      string
+	}{
+		{StateDegraded, 5120, 3000, "", StateOperational, "延迟 5120ms 超过阈值 3000ms (之前 operational)"},
+		{StateError, 0, 3000, "upstream_failure", StateOperational, "探测失败: upstream_failure (之前 operational)"},
+		{StateOperational, 320, 3000, "", StateDegraded, "已恢复 operational (延迟 320ms, 之前 degraded)"},
+	}
+	for _, c := range cases {
+		if got := probeAlertDetail(c.state, c.latency, c.threshold, c.errCat, c.prev); got != c.want {
+			t.Fatalf("probeAlertDetail(%q) = %q, want %q", c.state, got, c.want)
+		}
+	}
+}
+
+func TestChannelAlertTextIncludesName(t *testing.T) {
+	db := openSweepTestDB(t)
+	id, err := db.Channel.Create(&domain.Channel{Name: "野鸡站", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(db, nil, nil, DefaultConfig())
+	label := svc.channelLabel(id)
+	if want := fmt.Sprintf("%d 野鸡站", id); label != want {
+		t.Fatalf("channelLabel=%q want %q", label, want)
+	}
+	if got, want := channelAlertText(label, "探测失败"), fmt.Sprintf("渠道 #%d 野鸡站: 探测失败", id); got != want {
+		t.Fatalf("channelAlertText=%q want %q", got, want)
+	}
+	// Unknown channel: fall back to the bare id instead of failing the alert.
+	if got := svc.channelLabel(99999); got != "99999" {
+		t.Fatalf("unknown channel label=%q", got)
 	}
 }
 
