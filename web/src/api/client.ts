@@ -811,6 +811,10 @@ export const api = (client: ApiClient) => ({
   siteNews: (limit = 60, signal?: AbortSignal) =>
     client.get<SiteNewsFeed>(`/admin/site-news?limit=${limit}`, signal),
   refreshSiteNews: () => client.post<SiteNewsRefresh>("/admin/site-news/refresh", {}),
+  setSiteNewsEnabled: (siteId: number, enabled: boolean) =>
+    client.put<{ site_id: number; enabled: boolean }>(`/admin/site-news/sites/${siteId}`, {
+      enabled,
+    }),
   unifyApply: (groups: UnifyGroup[], deleteOriginals = true) =>
     client.post<UnifyApplyResult>("/admin/models/unify/apply", {
       // Removing the originals is what actually unifies a name: a parked

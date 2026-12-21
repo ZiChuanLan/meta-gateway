@@ -2090,6 +2090,8 @@ export interface SiteAnnouncement {
 export interface SiteNewsFeed {
   items: SiteAnnouncement[];
   sites: { readable: number; reported: number };
+  /** Muted board-readable sites, listed so the console can resume them. */
+  disabled_sites?: { id: number; name: string }[];
   last_fetched?: string;
 }
 
