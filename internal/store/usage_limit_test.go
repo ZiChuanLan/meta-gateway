@@ -167,3 +167,104 @@ func TestSavingAHigherLimitReleasesTheParkedChannel(t *testing.T) {
 		t.Fatalf("after lowering the limit: %q/%q, want auto_disabled/cost", reloaded.Status, reloaded.UsageLimitHit)
 	}
 }
+
+// A channel parked by its own usage limit must not be revived by a healthy
+// recovery probe: it is still over budget, so re-enabling it would let one
+// more over-budget request through on every probe cycle. Only raising the
+// limit (or a manual enable) releases it.
+func TestRecoveryDoesNotReviveUsageParkedChannel(t *testing.T) {
+	db := openTestDB(t)
+	channelID, err := db.Channel.Create(&domain.Channel{Name: "budget", Status: domain.StatusEnabled, UsageLimitCost: 0.01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spendThrough(t, db, channelID, "trip", 0.02, 10)
+
+	candidates, err := db.Channel.ListAutoDisabled()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ch := range candidates {
+		if ch.ID == channelID {
+			t.Fatalf("usage-parked channel %d must not be offered to the recovery probe", channelID)
+		}
+	}
+	recovered, err := db.Channel.RecoverAutoDisabled(channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered {
+		t.Fatal("RecoverAutoDisabled revived a usage-parked channel")
+	}
+	channel, err := db.Channel.GetByID(channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channel.Status != domain.StatusAutoDisabled || channel.UsageLimitHit != "cost" {
+		t.Fatalf("channel = %q/%q, want it still parked by its usage limit", channel.Status, channel.UsageLimitHit)
+	}
+}
+
+// AutoDisable reports whether it actually transitioned the channel, so callers
+// do not fire duplicate "auto disabled" alerts for a channel that was already
+// disabled (concurrent failures, manual disable, usage parking).
+func TestAutoDisableReportsTransition(t *testing.T) {
+	db := openTestDB(t)
+	channelID, err := db.Channel.Create(&domain.Channel{Name: "flaky", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transitioned, err := db.Channel.AutoDisable(channelID)
+	if err != nil || !transitioned {
+		t.Fatalf("first AutoDisable = %v/%v, want a transition", transitioned, err)
+	}
+	transitioned, err = db.Channel.AutoDisable(channelID)
+	if err != nil || transitioned {
+		t.Fatalf("second AutoDisable = %v/%v, want no transition", transitioned, err)
+	}
+
+	manualID, err := db.Channel.Create(&domain.Channel{Name: "manual", Status: domain.StatusDisabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transitioned, err = db.Channel.AutoDisable(manualID)
+	if err != nil || transitioned {
+		t.Fatalf("AutoDisable on a manually disabled channel = %v/%v, want no transition", transitioned, err)
+	}
+	manual, err := db.Channel.GetByID(manualID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manual.Status != domain.StatusDisabled {
+		t.Fatalf("manual channel status = %q, want it left disabled", manual.Status)
+	}
+}
+
+// Editing a channel's usage limit must not revive a channel the failure
+// circuit auto-disabled: it is only released when it is probed healthy (or
+// enabled by hand), not because an unrelated limit field was saved.
+func TestSavingALimitDoesNotReviveFailureParkedChannel(t *testing.T) {
+	db := openTestDB(t)
+	channelID, err := db.Channel.Create(&domain.Channel{Name: "breaker", Status: domain.StatusEnabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Channel.AutoDisable(channelID); err != nil {
+		t.Fatal(err)
+	}
+	channel, err := db.Channel.GetByID(channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel.UsageLimitCost = 5
+	if err := db.Channel.Update(channel); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.Channel.GetByID(channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != domain.StatusAutoDisabled {
+		t.Fatalf("status = %q, want the failure-parked channel to stay auto_disabled", after.Status)
+	}
+}
