@@ -4,6 +4,21 @@ All notable changes to Meta Gateway are documented here. Versions follow
 [SemVer](https://semver.org/); each entry lands together with its git tag and
 Docker image (`zichuanlan/meta-gateway:<version>`).
 
+## [v4.8.4] - 2026-12-21
+
+### Fixed
+
+- **删光站点全部连接后，不再继续轮询该站点的公告（#16）。** 公告采集原本只看「这个平台的站点有没有公告板」，站点下已经没有任何连接（渠道）时，调度器仍按站点表每轮去请求它的公告接口，公告也会一直留在控制台。现在 `sites` 新增 `site_news_enabled` 开关：删除站点最后一条连接时，在同一事务里关闭该站点的公告采集并清掉站点缓存（避免后台轮询继续读到旧开关）；重新给该站点添加连接（含 Exchange 恢复）时自动打开。同站点仍有其它连接时开关保持不变；`external-checkin` 外部签到站点按设计没有连接，不受影响。站点被删（含自动清理无连接的站点）时，同事务级联删除 `site_announcements` 里该站点的公告。
+- **升级自动回填老数据（迁移 145）。** `sites.site_news_enabled` 默认 1；迁移把没有连接、且不是 `external-checkin` 的老站点置 0，并清掉 `site_id` 已不存在的孤儿公告。
+- **控制台可以手动屏蔽 / 恢复单个站点的公告采集。** 公告面板每条公告旁新增「屏蔽此站点」，`PUT /admin/site-news/sites/{siteId}`（`{"enabled": false|true}`，站点不存在回 404）切换；被屏蔽的站点继续出现在 `GET /admin/site-news` 的 `disabled_sites` 里并带「恢复采集」按钮。屏蔽只停轮询、保留已有公告；`sites.readable` 与 `reported` 统计只算未屏蔽的站点。
+
+### Tests
+
+- 存储层：删最后一条连接关闭采集、同站点仍有连接与 `external-checkin` 不受影响、重新添加连接自动恢复、直接改开关后站点缓存失效、删站点与清理无连接站点级联删公告（`internal/store/site_news_test.go`）。
+- 服务层：删掉最后一条连接后 refresh 不再请求旧上游；手工屏蔽的站点出现在 `disabled_sites` 且不被轮询（`internal/sitenews/site_news_enabled_test.go`）。
+- HTTP 层：`PUT /admin/site-news/sites/{siteId}` 屏蔽 → 读站点为 false → feed 列进 `disabled_sites` → 恢复 → 缺失站点回 404（`internal/httpapi/site_news_test.go`）。
+- 前端：从公告行屏蔽站点、从屏蔽列表恢复采集（`web/src/features/SiteNewsPanel.test.tsx`）。
+
 ## [v4.8.3] - 2026-11-23
 
 ### Fixed
